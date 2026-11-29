@@ -737,13 +737,19 @@ local function buildPanel()
     "Prints every track, untrack and arrow decision.",
     setting("debug"))
 
-  panel:SetScript("OnShow", function()
+  local function syncAll(how)
     for _, c in ipairs(controls) do c.sync() end
+    dbg("options page synced", #controls, "controls (" .. how .. ")")
+  end
+  panel:SetScript("OnShow", function()
+    syncAll("OnShow")
     layout()
     -- Wrapped text reports its final height once it has been drawn at its width.
     C_Timer.After(0, layout)
     updateEdges()
   end)
+  -- The Settings window calls this on canvas pages when it shows or refreshes them.
+  panel.OnRefresh = function() syncAll("OnRefresh") end
 
   if Settings and Settings.RegisterCanvasLayoutCategory then
     local cat = Settings.RegisterCanvasLayoutCategory(panel, panel.name)
