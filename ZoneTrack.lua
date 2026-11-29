@@ -29,6 +29,7 @@ local orderGaveUp = false -- a reorder didn't stick; cleared on zone change / bu
 local pending = false
 local afterCombat = false
 local sortWanted = true   -- re-sort by distance on the next pass (arrow moved, zone, accept, turn-in)
+local poiSortPending = false -- a quest was just accepted: sort again once its map position arrives
 
 local arrowPaused = false -- you picked an arrow target yourself; cleared on zone change / button
 local expectSuper         -- quest we just pointed the arrow at
@@ -221,6 +222,14 @@ local function fixOrder(sortByDistance)
       if a.d or b.d then return a.d ~= nil end
       return a.i < b.i
     end)
+    if S.debug then
+      local parts = {}
+      for _, it in ipairs(main) do
+        parts[#parts + 1] = (C_QuestLog.GetTitleForQuestID and C_QuestLog.GetTitleForQuestID(it.q) or tostring(it.q))
+          .. " " .. (it.d and string.format("%dyd", it.d) or "no distance")
+      end
+      dbg("sort:", #parts > 0 and table.concat(parts, ", ") or "nothing to sort")
+    end
   end
   local want = {}
   for _, it in ipairs(main) do want[#want + 1] = it.q end
@@ -239,30 +248,58 @@ local function refresh(forceSort)
   -- On a flight path, wait for landing (PLAYER_CONTROL_GAINED) instead of re-tracking
   -- at every zone border you fly over.
   if UnitOnTaxi("player") then return end
-  local zone = zoneMap()
-  if not zone then return end
-  if zone ~= lastZone then
+  -- Where you are: a zone map, or an instance. Instances have no map of their own here
+  -- (the client reports the continent), so inside one the instance is matched to the
+  -- quest-log header the game files its quests under.
+  local place, placeName, instanceName
+  if IsInInstance() then
+    instanceName = GetInstanceInfo()
+    if not instanceName or instanceName == "" then return end
+    place, placeName = "instance:" .. instanceName, instanceName
+  else
+    local zone = zoneMap()
+    if not zone then return end
+    local info = C_Map.GetMapInfo(zone)
+    place, placeName = zone, (info and info.name or "?") .. " " .. zone
+  end
+  local entered = place ~= lastZone
+  if entered then
     wipe(suppressed)
-    lastZone = zone
+    lastZone = place
     orderGaveUp = false
     arrowPaused = false
     sortWanted = true
-    local info = C_Map.GetMapInfo(zone)
-    dbg("zone:", info and info.name or "?", zone)
+    dbg(instanceName and "instance:" or "zone:", placeName)
   end
 
-  -- Quests with a map area in this zone.
   local wanted, list = {}, {}
-  for _, e in ipairs(C_QuestLog.GetQuestsOnMap(zone) or {}) do
-    local q = e.questID
-    if q and not wanted[q] and not suppressed[q] then
-      local idx = C_QuestLog.GetLogIndexForQuestID(q)
-      if idx then
-        if S.turnIns or not C_QuestLog.IsComplete(q) then
-          wanted[q] = true
-          list[#list + 1] = { q = q, idx = idx, d = dist(q) }
-        end
+  local function want(q, idx)
+    if q and q > 0 and idx and not wanted[q] and not suppressed[q]
+        and (S.turnIns or not C_QuestLog.IsComplete(q)) then
+      wanted[q] = true
+      list[#list + 1] = { q = q, idx = idx, d = dist(q) }
+    end
+  end
+  if instanceName then
+    -- Quests under the quest-log header named after this instance.
+    local header, headers = nil, {}
+    for i = 1, (C_QuestLog.GetNumQuestLogEntries() or 0) do
+      local info = C_QuestLog.GetInfo(i)
+      if info and info.isHeader then
+        header = info.title
+        headers[#headers + 1] = tostring(header)
+      elseif info and header == instanceName then
+        want(info.questID, i)
       end
+    end
+    if entered then
+      dbg("quests under the", instanceName, "header:", #list,
+          #list == 0 and ("| headers in your log: " .. table.concat(headers, ", ")) or "")
+    end
+  else
+    -- Quests with a map area in this zone.
+    for _, e in ipairs(C_QuestLog.GetQuestsOnMap(place) or {}) do
+      want(e.questID, e.questID and C_QuestLog.GetLogIndexForQuestID(e.questID))
     end
   end
 
@@ -275,6 +312,21 @@ local function refresh(forceSort)
     end)
   else
     table.sort(list, function(a, b) return a.idx < b.idx end)
+  end
+
+  -- A quest you just accepted stays tracked until you reach the zone where its area is
+  -- (it shows up in this zone's list above): "go to Ironforge" stays visible all the way there.
+  for q in pairs(C.fresh) do
+    local idx = C_QuestLog.GetLogIndexForQuestID(q)
+    if not idx then
+      C.fresh[q] = nil
+    elseif wanted[q] then
+      C.fresh[q] = nil
+      dbg("reached the area of", title(q), "- handled like any other quest from now on")
+    elseif not suppressed[q] then
+      wanted[q] = true
+      list[#list + 1] = { q = q, idx = idx, d = dist(q) }
+    end
   end
 
   -- Finished quests from anywhere, quest log order, after this zone's quests.
@@ -380,8 +432,13 @@ function classifyPending()
       dbg("you untracked finished", title(q), "- won't track it again")
     else
       C.pins[q] = nil
-      suppressed[q] = true
-      dbg("you untracked", title(q), "- left alone until you change zones")
+      if C.fresh[q] then
+        C.fresh[q] = nil
+        dbg("you untracked new quest", title(q), "- handled like any other quest from now on")
+      else
+        suppressed[q] = true
+        dbg("you untracked", title(q), "- left alone until you change zones")
+      end
     end
   end
   if pendingSuper then
@@ -722,6 +779,7 @@ f:SetScript("OnEvent", function(self, ev, a1, a2)
     ZoneTrackChar = ZoneTrackChar or {}
     ZoneTrackChar.pins = ZoneTrackChar.pins or {}
     ZoneTrackChar.dismissed = ZoneTrackChar.dismissed or {}
+    ZoneTrackChar.fresh = ZoneTrackChar.fresh or {}
     C = ZoneTrackChar
     for _, e in ipairs({ "PLAYER_ENTERING_WORLD", "ZONE_CHANGED_NEW_AREA", "ZONE_CHANGED",
         "ZONE_CHANGED_INDOORS", "QUEST_ACCEPTED", "QUEST_REMOVED", "QUEST_LOG_UPDATE",
@@ -788,13 +846,24 @@ f:SetScript("OnEvent", function(self, ev, a1, a2)
     afterCombat = false
   elseif ev == "QUEST_ACCEPTED" then
     sortWanted = true
+    poiSortPending = true
     local q = a2 or a1
-    if q then autoMark[q] = true end
+    if q then
+      autoMark[q] = true
+      C.fresh[q] = true
+    end
+  elseif ev == "QUEST_POI_UPDATE" then
+    -- A new quest's map position may arrive after the accept; sort once more when it does.
+    if poiSortPending then
+      poiSortPending = false
+      sortWanted = true
+    end
   elseif ev == "QUEST_REMOVED" then
     sortWanted = true
     if a1 then
       autoMark[a1] = true
       C.pins[a1] = nil
+      C.fresh[a1] = nil
       C.dismissed[a1] = nil
       suppressed[a1] = nil
     end

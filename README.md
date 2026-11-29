@@ -15,6 +15,8 @@ or copy this folder to `World of Warcraft/_forever_/Interface/AddOns/ZoneTrack`.
 ## What it does
 
 - Tracks every quest that has a highlighted area on your current zone's map, and untracks the rest. A quest whose area shows on the edge of this zone's map (a neighbouring zone, a dungeon entrance) counts too: if it's on the map, it's tracked.
+- A quest you just accepted stays tracked until you reach the zone where its area is, so a "go to Ironforge" step stays visible all the way there. After that it is handled like any other quest; untracking it yourself ends this early.
+- Inside a dungeon (which has no map of its own), tracks the quests filed under that dungeon's name in your quest log.
 - Tracks finished quests waiting to be turned in, below this zone's quests. Hand-off steps (no item or spell reward, nothing to do but talk to someone) are skipped.
 - Sorts the tracker nearest-first and points the quest arrow at the nearest quest. Standing inside a quest's highlighted area counts as distance 0, so that quest wins. Outside, distance is the game's own distance to the middle of the quest's nearest area.
 - While you move, it checks again at the earliest moment the nearest quest could change (half the distance gap to the runner-up, at your current speed), and not at all while you stand still, stand inside an area, fly, or fight.
