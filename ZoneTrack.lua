@@ -33,10 +33,9 @@ local afterCombat = false
 local sortWanted = true   -- re-sort by distance on the next pass (arrow moved, zone, accept, turn-in)
 local poiSortPending = false -- a quest was just accepted: sort again once its map position arrives
 
-local arrowPaused = false -- you picked an arrow target yourself (see nearestTick for when that ends)
-local pausedQuest         -- the quest you picked
-local pausedNearest       -- what auto would have picked at that moment
-local pausedAccepted      -- the hold is for a quest you just accepted (only turn-in/gone ends it)
+local arrowPaused = false -- the arrow is held on a quest: your pick, or one you just accepted
+local pausedQuest         -- that quest; the hold lasts until it leaves your log or the arrow moves off it
+local pausedAccepted      -- the hold is for a quest you just accepted (otherwise it's your pick)
 local acceptedNow = {}    -- [questID] = true: accepted this frame
 local gone = {}           -- [questID] = true: turned in, not yet out of the log
 local expectSuper         -- quest we just pointed the arrow at
@@ -163,18 +162,16 @@ local function nearestTick(force, justSorted)
   -- On a tie (e.g. standing inside two overlapping areas) keep the current target.
   if curD and curD == dBest then best = cur end
 
-  -- A held arrow (your pick, or a quest you just accepted) lets go when it no longer makes sense.
+  -- A held arrow (your pick, or a quest you just accepted) stays on that quest until it
+  -- leaves your log (turned in, abandoned) or the arrow is moved off it. Nothing about
+  -- distance or progress ends it: a quest you picked across the map is where you're going.
   if arrowOn and arrowPaused and not force then
     local why
     if cur ~= pausedQuest then why = "the arrow moved off it"
     elseif gone[pausedQuest] or not C_QuestLog.GetLogIndexForQuestID(pausedQuest) then why = "it's gone"
-    elseif not pausedAccepted then
-      if C_QuestLog.IsComplete(pausedQuest) and pausedNearest ~= pausedQuest then why = "it's finished"
-      elseif best and pausedNearest and best ~= pausedNearest then why = "a different quest is nearest now"
-      end
     end
     if why then
-      arrowPaused, pausedQuest, pausedNearest, pausedAccepted = false, nil, nil, nil
+      arrowPaused, pausedQuest, pausedAccepted = false, nil, nil
       dbg("auto arrow back on:", why)
       if updateButton then updateButton() end
     end
@@ -213,16 +210,6 @@ local function nearestTick(force, justSorted)
     moveTimer = nil
     nearestTick()
   end)
-end
-
--- what auto would pick right now (for remembering it when you pick by hand)
-local function nearestNow()
-  local best, dBest = nil, math.huge
-  for _, q in ipairs(watchList()) do
-    local d = not gone[q] and dist(q)
-    if d and d < dBest then best, dBest = q, d end
-  end
-  return best
 end
 
 -- ---------------------------------------------------------------- tracker order
@@ -523,18 +510,13 @@ function classifyPending()
     end
   end
   if pendingSuper then
-    -- The game points the arrow at a quest you just accepted; that isn't your pick, but
-    -- (setting) it keeps the arrow until it's turned in: finish with that quest giver first.
-    if acceptedNow[pendingSuper] and S.newQuestArrow and S.autoArrow
-        and C_SuperTrack.GetSuperTrackedQuestID() == pendingSuper then
-      arrowPaused, pausedQuest, pausedNearest, pausedAccepted = true, pendingSuper, nil, true
-      dbg("new quest", title(pendingSuper), "keeps the arrow until it's turned in")
+    -- The arrow went to a quest you just accepted (ZoneTrack's QUEST_ACCEPTED handler, or the
+    -- game when nothing had the arrow). That isn't your pick; the hold was set on accept.
+    if acceptedNow[pendingSuper] then
+      -- nothing to classify
     elseif not autoMark[pendingSuper] and C_SuperTrack.GetSuperTrackedQuestID() == pendingSuper and S.autoArrow then
-      arrowPaused = true
-      pausedQuest = pendingSuper
-      pausedNearest = nearestNow()
-      pausedAccepted = nil
-      dbg("you pointed the arrow at", title(pendingSuper), "- auto arrow waits until it's done, or you move on")
+      arrowPaused, pausedQuest, pausedAccepted = true, pendingSuper, nil
+      dbg("you pointed the arrow at", title(pendingSuper), "- it stays there until that quest is turned in or you move the arrow")
     end
     pendingSuper = nil
     if updateButton then updateButton() end
@@ -737,7 +719,7 @@ local function whyLines(q)
   if a == "auto off" then
     t[#t + 1] = "Arrow: the auto arrow is off in the settings, so the arrow stays where you or the game put it."
   elseif a == "your pick" then
-    t[#t + 1] = "Arrow: you picked this quest. The auto arrow takes over again when it's finished or a different quest becomes the nearest."
+    t[#t + 1] = "Arrow: you picked this quest. It keeps the arrow until it's turned in or you point the arrow somewhere else. Click its map icon again to hand the arrow back."
   elseif a == "new quest" then
     t[#t + 1] = "Arrow: you just accepted this quest, so it keeps the arrow until you turn it in."
   elseif a == "nearest" then
@@ -996,14 +978,14 @@ local function buildPanel()
     setting("autoSort"))
   check("Point the quest arrow at the nearest quest",
     "Moves as you do. If you point the arrow at a quest yourself, it stays there (labeled \"your pick\") " ..
-    "until that quest is finished or a different quest becomes the nearest.",
+    "until that quest is turned in or you point the arrow somewhere else. Click its map icon again to hand the arrow back.",
     function() return S.autoArrow end,
     function(v) S.autoArrow = v; arrowPaused = false; nearestTick() end)
   do
     local get, set = setting("newQuestArrow")
-    check("A quest you just accepted keeps the arrow",
-      "The game points the arrow at a quest when you accept it. On: it stays there (labeled \"new quest\") " ..
-      "until you turn that quest in, so you finish with that quest giver first. Off: the arrow goes to the nearest quest right away.",
+    check("A quest you just accepted gets the arrow",
+      "When you accept a quest, the arrow moves to it (labeled \"new quest\") and stays until you turn that quest in, " ..
+      "so you finish with that quest giver first. Off: the arrow stays on the nearest quest.",
       get, set, "autoArrow")
   end
 
@@ -1162,6 +1144,15 @@ f:SetScript("OnEvent", function(self, ev, a1, a2)
       autoMark[q] = true
       acceptedNow[q] = true
       C.fresh[q] = true
+      -- The game only points the arrow at a new quest when nothing has the arrow, which
+      -- with the auto arrow on is never; so ZoneTrack points it (setting) and holds it there
+      -- until the quest is turned in: finish with that quest giver first.
+      if S.enabled and S.autoArrow and S.newQuestArrow then
+        arrowPaused, pausedQuest, pausedAccepted = true, q, true
+        pointArrow(q)
+        dbg("new quest", title(q), "has the arrow until it's turned in")
+        if updateButton then updateButton() end
+      end
     end
   elseif ev == "QUEST_POI_UPDATE" then
     -- A new quest's map position may arrive after the accept; sort once more when it does.
