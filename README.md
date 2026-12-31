@@ -19,9 +19,11 @@ or copy this folder to `World of Warcraft/_forever_/Interface/AddOns/ZoneTrack`.
 - Inside a dungeon (which has no map of its own), tracks the quests filed under that dungeon's name in your quest log.
 - Tracks finished quests waiting to be turned in, below this zone's quests. Hand-off steps (no item or spell reward, nothing to do but talk to someone) are skipped.
 - Sorts the tracker nearest-first and points the quest arrow at the nearest quest. Standing inside a quest's highlighted area counts as distance 0, so that quest wins. Outside, distance is the game's own distance to the middle of the quest's nearest area.
-- While you move, it checks again at the earliest moment the nearest quest could change (half the distance gap to the runner-up, at your current speed), and not at all while you stand still, stand inside an area, fly, or fight.
-- Quests you track yourself stay tracked in every zone. Untracking one of this zone's quests by hand leaves it untracked until you change zones. Picking a quest's arrow yourself pauses the automatic arrow until you change zones or click the button.
-- The tracker is re-sorted when the arrow moves to a different quest, you accept or turn in a quest, or you change zones, not after every kill (that's a setting). Nothing changes in combat or on a flight path; it catches up afterwards.
+- The tracker is sorted when you stop moving, when a different quest becomes the nearest, and when you change zones or accept or turn in a quest, so it holds still while you run. Reordering re-tracks only the quests that have to move up.
+- While you move, the only check is whether a different quest has become the nearest, timed for the earliest moment that could happen (half the distance gap to the runner-up, at your current speed). Nothing runs while you stand still, stand inside an area, fly or fight; it catches up afterwards.
+- Quests you track yourself stay tracked in every zone. Untracking one of this zone's quests by hand leaves it untracked until you change zones. A quest you pick yourself keeps the arrow until it's finished or turned in, or until a different quest becomes the nearest one.
+- A quest you just accepted keeps the arrow until it's turned in, so you finish with that quest giver first (a setting).
+- Shows why: a short label next to a quest in the tracker when it isn't there just because its area is on this zone's map (pinned, new, turn-in), and on the arrow's quest when it doesn't have the arrow just for being the nearest (your pick, new quest, auto off). Hovering a quest's title in the tracker explains it in full, with its distance. Both are settings.
 
 ## Using it
 
@@ -31,17 +33,10 @@ or copy this folder to `World of Warcraft/_forever_/Interface/AddOns/ZoneTrack`.
 ## Settings
 
 - Enabled
-- Keep quests I track by hand
-- Track this zone's finished quests
-- Track finished quests from every zone
-- Skip hand-off quests
-- Sort the tracker nearest-first
-- Re-sort after every quest update
-- Point the quest arrow at the nearest quest
-- Blizzard auto-tracks quests when you accept them (the game's own setting)
-- Show the ZoneTrack button
-- When the tracker is full, track first: quest log order or nearest quest area
-- Debug messages in chat
+- Which quests are tracked: keep quests I track by hand; track finished quests where you turn them in; track finished quests from every zone (and skip hand-off quests); when there are more quests than the tracker holds, track first by quest log order or nearest
+- Order and arrow: sort the tracker nearest-first; point the quest arrow at the nearest quest (and let a quest you just accepted keep it)
+- Showing why: label quests in the tracker; explain quests when you hover them
+- Other: the game's own auto-tracking setting; show the ZoneTrack button; debug messages in chat
 
 ## First run
 

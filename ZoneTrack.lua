@@ -10,9 +10,11 @@ local DEFAULTS = {
   finishedAnywhere = true,  -- also track finished quests from every zone, below this zone's
   skipHandOffs     = true,  -- ...except ones with no item/spell reward and no real objectives
   nearestFirst     = false, -- tracker full: false = quest log order, true = nearest first
-  autoSort         = true,  -- sort the tracker nearest-first when the arrow moves / zone / accept / turn-in
-  resortEvery      = false, -- ...also after every quest-log update (kill, loot, objective)
+  autoSort         = true,  -- keep the tracker sorted nearest-first (also while you move)
   autoArrow        = true,  -- point the quest arrow at the nearest tracked quest
+  newQuestArrow    = true,  -- a quest you just accepted keeps the arrow until it's turned in
+  labels           = true,  -- short "why" words next to quests in the tracker
+  hoverInfo        = true,  -- hovering a quest's title in the tracker explains it
   showButton       = true,
   debug            = false, -- chat log of every decision
 }
@@ -31,22 +33,28 @@ local afterCombat = false
 local sortWanted = true   -- re-sort by distance on the next pass (arrow moved, zone, accept, turn-in)
 local poiSortPending = false -- a quest was just accepted: sort again once its map position arrives
 
-local arrowPaused = false -- you picked an arrow target yourself; cleared on zone change / button
+local arrowPaused = false -- you picked an arrow target yourself (see nearestTick for when that ends)
+local pausedQuest         -- the quest you picked
+local pausedNearest       -- what auto would have picked at that moment
+local pausedAccepted      -- the hold is for a quest you just accepted (only turn-in/gone ends it)
+local acceptedNow = {}    -- [questID] = true: accepted this frame
+local gone = {}           -- [questID] = true: turned in, not yet out of the log
 local expectSuper         -- quest we just pointed the arrow at
 local reordering = false  -- inside applyOrder: arrow changes there are ours
 local moving = false
-local tickGen = 0
+local moveTimer           -- pending "nearest could change now" check while you move
+local lastNearest         -- nearest tracked quest at the last check
+local zoneSet = {}        -- [questID] = true: tracked because its area is on this zone's map
+local notHandOff = {}     -- [questID] = true: has a reward or real objectives (that never changes)
 
-local openSettings, updateButton
+local openSettings, updateButton, updateTags
 
 local function dbg(...)
   if S and S.debug then print("|cff66ccffZoneTrack|r", ...) end
 end
 
 local function title(q)
-  local i = C_QuestLog.GetLogIndexForQuestID(q)
-  local info = i and C_QuestLog.GetInfo(i)
-  return (info and info.title or "?") .. " (" .. tostring(q) .. ")"
+  return (C_QuestLog.GetTitleForQuestID(q) or "?") .. " (" .. tostring(q) .. ")"
 end
 
 local function isWatched(q)
@@ -80,14 +88,22 @@ end
 
 -- A hand-off is a quest with nothing to show for it: no item, no item choice, no spell,
 -- and no objectives other than "log" text (talk to / deliver to the next person).
+-- A quest's rewards and objectives never change, so a "not a hand-off" answer is kept.
+-- A "hand-off" answer is checked again next time: reward data can arrive after login.
 local function isHandOff(q)
-  if (GetNumQuestLogRewards(q) or 0) + (GetNumQuestLogChoices(q) or 0) > 0 then return false end
-  local sp = C_QuestInfoSystem and C_QuestInfoSystem.GetQuestRewardSpells and C_QuestInfoSystem.GetQuestRewardSpells(q)
-  if type(sp) == "table" and #sp > 0 then return false end
-  for _, o in ipairs(C_QuestLog.GetQuestObjectives(q) or {}) do
-    if o.type ~= "log" then return false end
+  if notHandOff[q] then return false end
+  local has = (GetNumQuestLogRewards(q) or 0) + (GetNumQuestLogChoices(q) or 0) > 0
+  if not has then
+    local sp = C_QuestInfoSystem and C_QuestInfoSystem.GetQuestRewardSpells and C_QuestInfoSystem.GetQuestRewardSpells(q)
+    has = type(sp) == "table" and #sp > 0
   end
-  return true
+  if not has then
+    for _, o in ipairs(C_QuestLog.GetQuestObjectives(q) or {}) do
+      if o.type ~= "log" then has = true break end
+    end
+  end
+  if has then notHandOff[q] = true end
+  return not has
 end
 
 -- Zone-level map (mapType 3) the player is in; walks up from caves/micro-dungeons.
@@ -107,88 +123,135 @@ end
 
 -- ---------------------------------------------------------------- arrow
 
-local schedule, classifyPending
+local schedule, classifyPending, sortList
 local function pointArrow(q)
   if C_SuperTrack.GetSuperTrackedQuestID() == q then return end
   expectSuper = q
   C_SuperTrack.SetSuperTrackedQuestID(q)
   dbg("arrow ->", title(q))
-  -- Reflow the tracker to match (refresh waits for combat to end by itself).
-  if S.autoSort then
-    sortWanted = true
-    schedule()
-  end
 end
 
--- Point the arrow at the nearest tracked quest. While you move, check again at the
--- earliest moment the nearest quest could change: each distance changes by at most the
--- distance you move, so the runner-up can't overtake before you've covered half the gap.
-local function nearestTick(force)
-  tickGen = tickGen + 1
+-- The nearest tracked quest gets the arrow (setting), and when it changes the tracker is
+-- re-sorted (setting). While you move, check again at the earliest moment a different
+-- quest could become the nearest: each distance changes by at most the distance you
+-- move, so the runner-up can't overtake before you've covered half the gap.
+-- justSorted: the caller just sorted the tracker, don't do it again.
+local function nearestTick(force, justSorted)
+  if moveTimer then moveTimer:Cancel(); moveTimer = nil end
   if not S.enabled then return end
-  if not force and (not S.autoArrow or arrowPaused) then return end
   if UnitOnTaxi("player") then return end
+  local arrowOn = force or S.autoArrow
 
-  local best, dBest = nil, math.huge
   local cur = C_SuperTrack.GetSuperTrackedQuestID()
-  local curD
-  local ds = {}
-  for _, q in ipairs(watchList()) do
-    local d = dist(q)
+  -- One pass over the watch list: nearest, and runner-up = nearest that is actually
+  -- farther (quests at exactly the same distance, same area, can never overtake).
+  local best, dBest, dNext, curD = nil, math.huge, math.huge, nil
+  for i = 1, C_QuestLog.GetNumQuestWatches() do
+    local q = C_QuestLog.GetQuestIDForQuestWatchIndex(i)
+    -- a quest being turned in is still in the tracker for a moment; never aim at it
+    local d = q and not gone[q] and C_QuestLog.GetLogIndexForQuestID(q) and dist(q)
     if d then
-      ds[#ds + 1] = d
       if q == cur then curD = d end
-      if d < dBest then best, dBest = q, d end
+      if d < dBest then
+        dNext = dBest
+        best, dBest = q, d
+      elseif d > dBest and d < dNext then
+        dNext = d
+      end
     end
-  end
-  -- Runner-up = nearest quest that is actually farther. Quests at exactly the same
-  -- distance (same area) can never overtake each other, so they don't count.
-  local dNext = math.huge
-  for _, d in ipairs(ds) do
-    if d > dBest and d < dNext then dNext = d end
   end
   -- On a tie (e.g. standing inside two overlapping areas) keep the current target.
   if curD and curD == dBest then best = cur end
-  if best then pointArrow(best) end
 
-  -- Inside an area the nearest can only change when you leave it, and leaving fires
-  -- PLAYER_INSIDE_QUEST_BLOB_STATE_CHANGED, so no timer is needed then.
-  if dBest == 0 then return end
+  -- A held arrow (your pick, or a quest you just accepted) lets go when it no longer makes sense.
+  if arrowOn and arrowPaused and not force then
+    local why
+    if cur ~= pausedQuest then why = "the arrow moved off it"
+    elseif gone[pausedQuest] or not C_QuestLog.GetLogIndexForQuestID(pausedQuest) then why = "it's gone"
+    elseif not pausedAccepted then
+      if C_QuestLog.IsComplete(pausedQuest) and pausedNearest ~= pausedQuest then why = "it's finished"
+      elseif best and pausedNearest and best ~= pausedNearest then why = "a different quest is nearest now"
+      end
+    end
+    if why then
+      arrowPaused, pausedQuest, pausedNearest, pausedAccepted = false, nil, nil, nil
+      dbg("auto arrow back on:", why)
+      if updateButton then updateButton() end
+    end
+  end
 
+  local nearestChanged = best ~= nil and best ~= lastNearest
+  lastNearest = best
+  -- Sort before moving the arrow: re-tracking the arrow's own quest would clear the arrow.
+  if nearestChanged and not justSorted then sortList() end
+  if arrowOn and best and (force or not arrowPaused) then pointArrow(best) end
+
+  if not (arrowOn or S.autoSort) or not moving then return end
+  -- Inside an area the nearest only changes when you leave it, which fires
+  -- PLAYER_INSIDE_QUEST_BLOB_STATE_CHANGED.
+  if dBest == 0 or dNext == math.huge then
+    if S.debug then dbg("move check: none needed -", dBest == 0 and "you're in a quest area" or "nothing to overtake") end
+    return
+  end
   -- GetUnitSpeed is a secret value while unit stats are restricted (combat); no timer
   -- then. PLAYER_REGEN_ENABLED re-runs this.
   local speed = GetUnitSpeed("player")
-  if issecretvalue and issecretvalue(speed) then return end
-  speed = speed or 0
-  if moving and speed > 0 and dNext < math.huge then
-    local delay = (dNext - dBest) / 2 / speed
-    local gen = tickGen
-    C_Timer.After(delay, function()
-      if gen == tickGen then nearestTick() end
-    end)
+  if issecretvalue and issecretvalue(speed) then
+    if S.debug then dbg("move check: none - your speed is hidden until the fight ends") end
+    return
   end
+  if not speed or speed <= 0 then
+    if S.debug then dbg("move check: none - the game reports speed 0") end
+    return
+  end
+  local wait = (dNext - dBest) / 2 / speed
+  if S.debug then
+    dbg(string.format("move check in %.1fs (nearest %s at %d yd, next at %d yd, speed %.1f yd/s)",
+      wait, title(best), math.floor(dBest + 0.5), math.floor(dNext + 0.5), speed))
+  end
+  moveTimer = C_Timer.NewTimer(wait, function()
+    moveTimer = nil
+    nearestTick()
+  end)
+end
+
+-- what auto would pick right now (for remembering it when you pick by hand)
+local function nearestNow()
+  local best, dBest = nil, math.huge
+  for _, q in ipairs(watchList()) do
+    local d = not gone[q] and dist(q)
+    if d and d < dBest then best, dBest = q, d end
+  end
+  return best
 end
 
 -- ---------------------------------------------------------------- tracker order
 
 -- The tracker draws the watch list in order, and the client inserts every new watch at
--- position 1. To reach an order: keep the part at the bottom that already matches,
--- untrack the rest, and re-track it bottom-to-top.
+-- position 1. Untracking a quest leaves the others in their order, so: find the longest
+-- tail of the wanted order that the current list already has in the same relative order
+-- (gaps allowed), leave those quests alone, and re-track only the ones above it,
+-- bottom-to-top. Moving one quest to the top re-tracks just that quest.
 local function applyOrder(want)
   local cur = watchList()
   if #cur ~= #want then return true end
-  local keep = 0
-  while keep < #cur and cur[#cur - keep] == want[#want - keep] do keep = keep + 1 end
-  if keep == #cur then return true end
+  local j, k = #cur, #want + 1
+  for i = #want, 1, -1 do
+    while j >= 1 and cur[j] ~= want[i] do j = j - 1 end
+    if j < 1 then break end
+    j, k = j - 1, i
+  end
+  if k == 1 then return true end
+  if S.debug then dbg("reorder: re-tracking", k - 1, "of", #want) end
   -- Untracking the quest the arrow points at clears the arrow; put it back afterwards.
   local arrow = C_SuperTrack.GetSuperTrackedQuestID()
   reordering = true
-  for i = 1, #want - keep do
+  for i = 1, k - 1 do
     local q = want[i]
     expect[q] = false
     C_QuestLog.RemoveQuestWatch(q)
   end
-  for i = #want - keep, 1, -1 do
+  for i = k - 1, 1, -1 do
     local q = want[i]
     expect[q] = true
     C_QuestLog.AddQuestWatch(q)
@@ -240,6 +303,18 @@ local function fixOrder(sortByDistance)
   end
 end
 
+-- Distance sort outside a full pass: when you stop moving, or the nearest quest changes.
+-- In combat it waits for the fight to end (PLAYER_REGEN_ENABLED runs a pass that sorts).
+function sortList()
+  if not S.enabled or not S.autoSort then return end
+  if InCombatLockdown() then
+    sortWanted, afterCombat = true, true
+    return
+  end
+  if UnitOnTaxi("player") then return end
+  fixOrder(true)
+end
+
 -- ---------------------------------------------------------------- main pass
 
 local function refresh(forceSort)
@@ -277,7 +352,8 @@ local function refresh(forceSort)
     if q and q > 0 and idx and not wanted[q] and not suppressed[q]
         and (S.turnIns or not C_QuestLog.IsComplete(q)) then
       wanted[q] = true
-      list[#list + 1] = { q = q, idx = idx, d = dist(q) }
+      -- distance only matters for "when the tracker is full, track the nearest first"
+      list[#list + 1] = { q = q, idx = idx, d = S.nearestFirst and dist(q) or nil }
     end
   end
   if instanceName then
@@ -303,6 +379,9 @@ local function refresh(forceSort)
     end
   end
 
+  wipe(zoneSet)
+  for q in pairs(wanted) do zoneSet[q] = true end
+
   -- Who gets in first when the tracker is full.
   if S.nearestFirst then
     table.sort(list, function(a, b)
@@ -325,7 +404,7 @@ local function refresh(forceSort)
       dbg("reached the area of", title(q), "- handled like any other quest from now on")
     elseif not suppressed[q] then
       wanted[q] = true
-      list[#list + 1] = { q = q, idx = idx, d = dist(q) }
+      list[#list + 1] = { q = q, idx = idx, d = S.nearestFirst and dist(q) or nil }
     end
   end
 
@@ -388,9 +467,11 @@ local function refresh(forceSort)
 
   -- Distance sort only at the moments that call for it; any other pass just keeps
   -- finished quests at the bottom, so the list doesn't reshuffle with every kill/loot.
-  fixOrder(forceSort or (S.autoSort and (sortWanted or S.resortEvery)))
+  local sorted = forceSort or (S.autoSort and sortWanted)
+  fixOrder(sorted)
   sortWanted = false
-  nearestTick()
+  nearestTick(false, sorted)
+  if updateTags then updateTags() end
 end
 
 function schedule()
@@ -442,16 +523,26 @@ function classifyPending()
     end
   end
   if pendingSuper then
-    -- The game points the arrow at a quest you just accepted; that isn't your pick.
-    if not autoMark[pendingSuper] and C_SuperTrack.GetSuperTrackedQuestID() == pendingSuper and S.autoArrow then
+    -- The game points the arrow at a quest you just accepted; that isn't your pick, but
+    -- (setting) it keeps the arrow until it's turned in: finish with that quest giver first.
+    if acceptedNow[pendingSuper] and S.newQuestArrow and S.autoArrow
+        and C_SuperTrack.GetSuperTrackedQuestID() == pendingSuper then
+      arrowPaused, pausedQuest, pausedNearest, pausedAccepted = true, pendingSuper, nil, true
+      dbg("new quest", title(pendingSuper), "keeps the arrow until it's turned in")
+    elseif not autoMark[pendingSuper] and C_SuperTrack.GetSuperTrackedQuestID() == pendingSuper and S.autoArrow then
       arrowPaused = true
-      dbg("you pointed the arrow at", title(pendingSuper), "- auto arrow paused until you change zones or click the button")
+      pausedQuest = pendingSuper
+      pausedNearest = nearestNow()
+      pausedAccepted = nil
+      dbg("you pointed the arrow at", title(pendingSuper), "- auto arrow waits until it's done, or you move on")
     end
     pendingSuper = nil
     if updateButton then updateButton() end
+    if updateTags then updateTags() end
   end
   wipe(pendingWatch)
   wipe(autoMark)
+  wipe(acceptedNow)
 end
 
 local function onSuperTrackChanged()
@@ -465,9 +556,10 @@ local function onSuperTrackChanged()
   if not cur or cur == 0 then
     -- Arrow target gone (quest untracked/turned in, or cleared outside a reorder):
     -- your pick no longer exists, so auto takes over again.
+    -- Re-pick next frame, once a turned-in quest has left the tracker.
     dbg("arrow cleared")
     arrowPaused = false
-    nearestTick()
+    schedule()
     if updateButton then updateButton() end
     return
   end
@@ -529,15 +621,16 @@ local function buildButton()
   button:SetScript("OnEnter", function(self)
     GameTooltip:SetOwner(self, "ANCHOR_LEFT")
     GameTooltip:AddLine("ZoneTrack")
-    GameTooltip:AddLine("Left-click: sort the tracker by distance and point the arrow at the nearest quest", 1, 1, 1, true)
+    GameTooltip:AddLine("Left-click: sort the tracker now and point the arrow at the nearest quest (ends a held arrow)", 1, 1, 1, true)
     GameTooltip:AddLine("Right-click: settings", 1, 1, 1)
     GameTooltip:AddLine("Drag: move this button", 1, 1, 1)
     if not S.enabled then
       GameTooltip:AddLine("ZoneTrack is turned off", 1, 0.3, 0.3)
     elseif not S.autoArrow then
       GameTooltip:AddLine("Auto arrow: off", 0.7, 0.7, 0.7)
-    elseif arrowPaused then
-      GameTooltip:AddLine("Auto arrow: paused (you picked a quest)", 1, 0.8, 0.2)
+    elseif arrowPaused and pausedQuest then
+      GameTooltip:AddLine("Auto arrow: held on " .. (C_QuestLog.GetTitleForQuestID(pausedQuest) or "?") ..
+        (pausedAccepted and " (new quest, until it's turned in)" or " (your pick)"), 1, 0.8, 0.2, true)
     else
       GameTooltip:AddLine("Auto arrow: on", 0.3, 1, 0.3)
     end
@@ -550,6 +643,148 @@ local function buildButton()
     icon:SetDesaturated(not S.enabled)
   end
   updateButton()
+end
+
+-- ---------------------------------------------------------------- why: labels and hover
+
+-- Why ZoneTrack has a quest tracked; nil when it isn't ZoneTrack's doing.
+local function trackReason(q)
+  if not S.enabled or not isWatched(q) then return nil end
+  if S.keepPins and C.pins[q] then return "pinned" end
+  if C.fresh[q] then return "new" end
+  if extras[q] then return "turn-in" end
+  if zoneSet[q] then return "zone" end
+end
+
+-- Why the arrow is on this quest; nil when it isn't.
+local function arrowReason(q)
+  if not S.enabled or C_SuperTrack.GetSuperTrackedQuestID() ~= q then return nil end
+  if not S.autoArrow then return "auto off" end
+  if arrowPaused and pausedQuest == q then return pausedAccepted and "new quest" or "your pick" end
+  return "nearest"
+end
+
+-- Labels sit left of each quest's map button, outside the tracker: text the tracker
+-- doesn't know about can't take space in its layout. Each label is our own FontString
+-- on the quest's block, kept in our table; nothing is written into Blizzard's tables.
+local trackerModules = {}
+local labelOf = setmetatable({}, { __mode = "k" })
+local poiWidth
+
+local function setLabel(block, q)
+  local fs = labelOf[block]
+  local text
+  if S.labels and S.enabled then
+    local r, a = trackReason(q), arrowReason(q)
+    if r == "zone" then r = nil end
+    if a == "nearest" then a = nil end
+    a = a and ("arrow: " .. a)
+    text = r and a and (r .. ", " .. a) or r or a
+  end
+  if not text then
+    if fs then fs:Hide() end
+    return
+  end
+  local header = block.HeaderText
+  if not header then return end
+  if not fs then
+    fs = block:CreateFontString(nil, "ARTWORK")
+    fs:SetFontObject(header:GetFontObject() or GameFontNormalSmall)
+    fs:SetJustifyH("RIGHT")
+    fs:SetTextColor(0.4, 0.8, 1)
+    labelOf[block] = fs
+  end
+  -- Blizzard anchors the map button's right edge 7px left of the title; all map
+  -- buttons share one template, so any one gives the width.
+  if block.poiButton then poiWidth = block.poiButton:GetWidth() end
+  fs:ClearAllPoints()
+  fs:SetPoint("TOPRIGHT", header, "TOPLEFT", -(7 + (poiWidth or 0) + 4), 0)
+  fs:SetText(text)
+  fs:Show()
+end
+
+function updateTags()
+  for _, m in ipairs(trackerModules) do
+    for i = 1, C_QuestLog.GetNumQuestWatches() do
+      local q = C_QuestLog.GetQuestIDForQuestWatchIndex(i)
+      local block = q and m:GetExistingBlock(q)
+      if block then setLabel(block, q) end
+    end
+  end
+end
+
+local function whyLines(q)
+  local t = {}
+  local r = trackReason(q)
+  if r == "pinned" then
+    t[#t + 1] = "Pinned: you tracked it yourself, so it stays tracked in every zone. Untrack it to undo that."
+  elseif r == "new" then
+    t[#t + 1] = "New: you just accepted it. It stays tracked until you reach the zone with its area; from then on it's handled like the rest."
+  elseif r == "turn-in" then
+    t[#t + 1] = "Turn-in: finished, and handed in somewhere else. If you untrack it, it stays untracked."
+  elseif r == "zone" then
+    t[#t + 1] = C_QuestLog.IsComplete(q) and "Finished; you hand it in in this zone." or "Its area is on this zone's map."
+  else
+    t[#t + 1] = "ZoneTrack didn't track this one (you or the game just did)."
+  end
+  local d = dist(q)
+  if d == 0 then
+    t[#t + 1] = "You're in its area."
+  elseif d then
+    t[#t + 1] = math.floor(d + 0.5) .. " yd to the middle of its nearest area."
+  end
+  local a = arrowReason(q)
+  if a == "auto off" then
+    t[#t + 1] = "Arrow: the auto arrow is off in the settings, so the arrow stays where you or the game put it."
+  elseif a == "your pick" then
+    t[#t + 1] = "Arrow: you picked this quest. The auto arrow takes over again when it's finished or a different quest becomes the nearest."
+  elseif a == "new quest" then
+    t[#t + 1] = "Arrow: you just accepted this quest, so it keeps the arrow until you turn it in."
+  elseif a == "nearest" then
+    t[#t + 1] = "Arrow: it's the nearest tracked quest."
+  end
+  return t
+end
+
+-- Blizzard announces hovers on a quest's title in the tracker. In a group it shows a
+-- party-progress tooltip first and ZoneTrack adds to it; otherwise it shows none, so
+-- ZoneTrack's lines are the tooltip. Blizzard hides GameTooltip when the mouse leaves.
+local function explain(block, q, inGroup)
+  if not S.hoverInfo or not S.enabled or not q then return end
+  if inGroup then
+    GameTooltip:AddLine(" ")
+  else
+    GameTooltip:ClearAllPoints()
+    GameTooltip:SetPoint("TOPRIGHT", block, "TOPLEFT", 0, 0)
+    GameTooltip:SetOwner(block, "ANCHOR_PRESERVE")
+  end
+  GameTooltip:AddLine("ZoneTrack", 0.4, 0.8, 1)
+  for _, line in ipairs(whyLines(q)) do GameTooltip:AddLine(line, 1, 1, 1, true) end
+  GameTooltip:Show()
+end
+
+local hoverOwner = {}
+local function hookTracker()
+  if #trackerModules > 0 then return true end
+  for _, m in ipairs({ _G.QuestObjectiveTracker, _G.CampaignQuestObjectiveTracker }) do
+    if type(m) == "table" and m.UpdateSingle and m.GetExistingBlock then
+      trackerModules[#trackerModules + 1] = m
+      -- Runs after Blizzard lays out each quest (blocks are reused, so set it every time).
+      hooksecurefunc(m, "UpdateSingle", function(self, quest)
+        local q = quest and quest.GetID and quest:GetID()
+        local block = q and self:GetExistingBlock(q)
+        if block then setLabel(block, q) end
+      end)
+    end
+  end
+  if #trackerModules == 0 then return false end
+  if EventRegistry and EventRegistry.RegisterCallback then
+    EventRegistry:RegisterCallback("OnQuestBlockHeader.OnEnter", function(_, block, q, inGroup)
+      explain(block, q, inGroup)
+    end, hoverOwner)
+  end
+  dbg("hooked the quest tracker (" .. #trackerModules .. " quest sections)")
+  return true
 end
 
 -- ---------------------------------------------------------------- options
@@ -641,10 +876,27 @@ local function buildPanel()
     row.measure = function() return head:GetStringHeight() end
   end
 
-  local function check(label, desc, get, set)
+  local function heading(text)
+    local row = newRow(GAP * 2)
+    row.gap = GAP * 2
+    local h = row:CreateFontString(nil, "ARTWORK", "GameFontNormal")
+    h:SetPoint("TOPLEFT", MARGIN, 0)
+    h:SetPoint("RIGHT", row, "RIGHT", -MARGIN, 0)
+    h:SetJustifyH("LEFT")
+    h:SetText(text)
+    row.measure = function() return h:GetStringHeight() end
+  end
+
+  local function syncControls()
+    for _, c in ipairs(controls) do c.sync() end
+  end
+
+  -- parent: a setting this one only applies under; the row is indented one checkbox
+  -- width and greyed out while the parent is off.
+  local function check(label, desc, get, set, parent)
     local row = newRow()
     local cb = CreateFrame("CheckButton", nil, row, "UICheckButtonTemplate")
-    cb:SetPoint("TOPLEFT", MARGIN, 0)
+    cb:SetPoint("TOPLEFT", MARGIN + (parent and cb:GetWidth() or 0), 0)
     local l = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
     l:SetPoint("LEFT", cb, "RIGHT", 4, 1)
     l:SetPoint("RIGHT", row, "RIGHT", -MARGIN, 0)
@@ -661,54 +913,57 @@ local function buildPanel()
     end
     cb:SetScript("OnClick", function(self)
       set(self:GetChecked() and true or false)
+      syncControls()
       if updateButton then updateButton() end
+      if updateTags then updateTags() end
       schedule()
     end)
-    cb.sync = function() cb:SetChecked(get()) end
+    cb.sync = function()
+      cb:SetChecked(get())
+      local on = not parent or S[parent]
+      cb:SetEnabled(on and true or false)
+      l:SetFontObject(on and GameFontHighlight or GameFontDisable)
+    end
     controls[#controls + 1] = cb
   end
   local function setting(key) return function() return S[key] end, function(v) S[key] = v end end
 
   check("Enabled",
-    "Track the quests that have a highlighted area on this zone's map, and untrack the rest.",
+    "Track the quests with a highlighted area on this zone's map and untrack the rest. " ..
+    "Off: ZoneTrack stops changing the tracker and the arrow, and leaves them as they are.",
     setting("enabled"))
+
+  heading("Which quests are tracked")
   check("Keep quests I track by hand",
-    "A quest you track yourself stays tracked in every zone. Off: it gets untracked like the rest when it has no area here.",
+    "A quest you track yourself stays tracked in every zone (labeled \"pinned\"). " ..
+    "Off: it's untracked like the rest once its area isn't on this zone's map.",
     setting("keepPins"))
-  check("Track this zone's finished quests",
-    "When a quest is finished, track it in the zone where you turn it in.",
+  check("Track finished quests where you turn them in",
+    "A finished quest's area moves to where you hand it in, so it's tracked in that zone like the others. " ..
+    "Off: a quest leaves the tracker once it's finished (unless the next setting keeps it).",
     setting("turnIns"))
   check("Track finished quests from every zone",
-    "Listed below this zone's quests, so you can see what's waiting to be turned in.",
+    "Listed at the bottom (labeled \"turn-in\") so you can see what's waiting to be handed in. " ..
+    "Untrack one and it stays untracked.",
     setting("finishedAnywhere"))
-  check("Skip hand-off quests",
-    "Finished quests with no item or spell reward and nothing done but talking to someone aren't tracked.",
-    setting("skipHandOffs"))
-  check("Sort the tracker nearest-first",
-    "When the arrow moves to a different quest, you accept or turn in a quest, or you change zones. In combat it waits until the fight ends.",
-    setting("autoSort"))
-  check("Re-sort after every quest update",
-    "Also re-sort after every kill, loot or objective change, not only when the arrow moves. The list moves around more.",
-    setting("resortEvery"))
-  check("Point the quest arrow at the nearest quest",
-    "Rechecks as you move. Picking a quest's arrow yourself pauses this until you change zones or click the button.",
-    function() return S.autoArrow end,
-    function(v) S.autoArrow = v; arrowPaused = false; nearestTick() end)
-  check("Blizzard auto-tracks quests when you accept them",
-    "Game setting (autoQuestWatch). Either way, a new quest with no area in this zone gets untracked.",
-    function() return GetCVar("autoQuestWatch") == "1" end,
-    function(v) SetCVar("autoQuestWatch", v and "1" or "0") end)
-  check("Show the ZoneTrack button",
-    "Left-click sorts and re-aims the arrow, right-click opens these settings, drag to move it.",
-    setting("showButton"))
+  do
+    -- (a call in the middle of an argument list only passes its first value)
+    local get, set = setting("skipHandOffs")
+    check("Skip hand-off quests",
+      "Leave out finished quests that are only \"go talk to someone\": no item or spell reward " ..
+      "and no objectives besides the talking.",
+      get, set, "finishedAnywhere")
+  end
 
   do
+    local max = Constants and Constants.QuestWatchConsts and Constants.QuestWatchConsts.MAX_QUEST_WATCHES
     local row = newRow()
     local oh = row:CreateFontString(nil, "ARTWORK", "GameFontHighlight")
     oh:SetPoint("TOPLEFT", MARGIN + 4, 0)
     oh:SetPoint("RIGHT", row, "RIGHT", -MARGIN, 0)
     oh:SetJustifyH("LEFT")
-    oh:SetText("When the tracker is full, track first:")
+    oh:SetText(max and ("When there are more than " .. max .. " quests to track (the tracker's limit), track first:")
+      or "When the tracker is full, track first:")
     row.measure = function() return oh:GetStringHeight() end
   end
   local function radio(label, val)
@@ -724,17 +979,57 @@ local function buildPanel()
     row.measure = function() return math.max(rb:GetHeight(), l:GetStringHeight()) end
     rb:SetScript("OnClick", function()
       S.nearestFirst = val
-      for _, c in ipairs(controls) do c.sync() end
+      syncControls()
       schedule()
     end)
     rb.sync = function() rb:SetChecked(S.nearestFirst == val) end
     controls[#controls + 1] = rb
   end
-  radio("Quest log order", false)
-  radio("Nearest quest area", true)
+  radio("Quests in quest log order", false)
+  radio("The nearest quests", true)
 
+  heading("Order and arrow")
+  check("Sort the tracker nearest-first",
+    "Sorted when you stop moving, when a different quest becomes the nearest, and when you change zones " ..
+    "or accept or turn in a quest, so it holds still while you run. In a fight it waits until the fight ends. " ..
+    "Finished quests from other zones stay at the bottom.",
+    setting("autoSort"))
+  check("Point the quest arrow at the nearest quest",
+    "Moves as you do. If you point the arrow at a quest yourself, it stays there (labeled \"your pick\") " ..
+    "until that quest is finished or a different quest becomes the nearest.",
+    function() return S.autoArrow end,
+    function(v) S.autoArrow = v; arrowPaused = false; nearestTick() end)
+  do
+    local get, set = setting("newQuestArrow")
+    check("A quest you just accepted keeps the arrow",
+      "The game points the arrow at a quest when you accept it. On: it stays there (labeled \"new quest\") " ..
+      "until you turn that quest in, so you finish with that quest giver first. Off: the arrow goes to the nearest quest right away.",
+      get, set, "autoArrow")
+  end
+
+  heading("Showing why")
+  check("Label quests in the tracker",
+    "A short word left of a quest that isn't there just because its area is on this zone's map: " ..
+    "pinned, new or turn-in. The arrow's quest also says why it has the arrow when that isn't simply " ..
+    "\"it's the nearest\": your pick, new quest, or auto off.",
+    setting("labels"))
+  check("Explain quests when you hover them",
+    "Hovering a quest's title in the tracker shows why it's tracked, why it has the arrow, and how far away it is.",
+    setting("hoverInfo"))
+
+  heading("Other")
+  check("Game setting: track quests automatically",
+    "Blizzard's own auto-tracking (autoQuestWatch): it tracks a quest when you accept it or make progress on it. " ..
+    "ZoneTrack tracks new quests itself, so with ZoneTrack on this only adds back-and-forth: a quest you make " ..
+    "progress on in another zone gets tracked by the game, then untracked by ZoneTrack.",
+    function() return GetCVar("autoQuestWatch") == "1" end,
+    function(v) SetCVar("autoQuestWatch", v and "1" or "0") end)
+  check("Show the ZoneTrack button",
+    "The spyglass. Left-click: sort the tracker now and point the arrow at the nearest quest (ends a held arrow). " ..
+    "Right-click: these settings. Drag: move it.",
+    setting("showButton"))
   check("Debug messages in chat",
-    "Prints every track, untrack and arrow decision.",
+    "Prints every track, untrack, sort and arrow decision.",
     setting("debug"))
 
   local function syncAll(how)
@@ -774,8 +1069,11 @@ local f = CreateFrame("Frame")
 f:RegisterEvent("ADDON_LOADED")
 f:SetScript("OnEvent", function(self, ev, a1, a2)
   if ev == "ADDON_LOADED" then
+    if a1 == "Blizzard_ObjectiveTracker" and S then
+      if hookTracker() then self:UnregisterEvent("ADDON_LOADED") end
+      return
+    end
     if a1 ~= ADDON then return end
-    self:UnregisterEvent("ADDON_LOADED")
     local firstRun = ZoneTrackSettings == nil
     ZoneTrackSettings = ZoneTrackSettings or {}
     for k, v in pairs(DEFAULTS) do
@@ -792,11 +1090,12 @@ f:SetScript("OnEvent", function(self, ev, a1, a2)
         "QUEST_POI_UPDATE", "QUEST_WATCH_LIST_CHANGED", "SUPER_TRACKING_CHANGED",
         "PLAYER_STARTED_MOVING", "PLAYER_STOPPED_MOVING", "PLAYER_REGEN_ENABLED",
         "PLAYER_INSIDE_QUEST_BLOB_STATE_CHANGED", "PLAYER_MOUNT_DISPLAY_CHANGED",
-        "QUEST_WATCH_UPDATE", "PLAYER_CONTROL_GAINED" }) do
+        "QUEST_WATCH_UPDATE", "PLAYER_CONTROL_GAINED", "QUEST_TURNED_IN", "UPDATE_SHAPESHIFT_FORM" }) do
       self:RegisterEvent(e)
     end
     buildPanel()
     buildButton()
+    if hookTracker() then self:UnregisterEvent("ADDON_LOADED") end
     if firstRun then
       print("|cff66ccffZoneTrack|r tracks the quests with a highlighted area on your current zone's map, " ..
         "plus finished quests waiting to be turned in, and untracks the rest. Quests you track by hand " ..
@@ -836,15 +1135,20 @@ f:SetScript("OnEvent", function(self, ev, a1, a2)
     if moving then return end
   elseif ev == "PLAYER_STARTED_MOVING" then
     moving = true
+    dbg("started moving")
     nearestTick()
     return
-  elseif ev == "PLAYER_MOUNT_DISPLAY_CHANGED" then
-    -- Speed changed without a new "started moving"; re-time the next check.
+  elseif ev == "PLAYER_MOUNT_DISPLAY_CHANGED" or ev == "UPDATE_SHAPESHIFT_FORM" then
+    -- Speed changed (mount, travel form) without a new "started moving"; re-time the next check.
     nearestTick()
     return
   elseif ev == "PLAYER_STOPPED_MOVING" then
+    -- Stopped: the list holds still now, so this is when it gets sorted. Sort first, then
+    -- the arrow, so the arrow's quest is already in place (re-tracking it clears the arrow).
     moving = false
-    nearestTick()
+    dbg("stopped moving")
+    sortList()
+    nearestTick(false, true)
     return
   elseif ev == "PLAYER_REGEN_ENABLED" then
     nearestTick()
@@ -856,6 +1160,7 @@ f:SetScript("OnEvent", function(self, ev, a1, a2)
     local q = a2 or a1
     if q then
       autoMark[q] = true
+      acceptedNow[q] = true
       C.fresh[q] = true
     end
   elseif ev == "QUEST_POI_UPDATE" then
@@ -864,14 +1169,21 @@ f:SetScript("OnEvent", function(self, ev, a1, a2)
       poiSortPending = false
       sortWanted = true
     end
+  elseif ev == "QUEST_TURNED_IN" then
+    if a1 then
+      gone[a1] = true
+      autoMark[a1] = true
+    end
   elseif ev == "QUEST_REMOVED" then
     sortWanted = true
     if a1 then
+      gone[a1] = nil
       autoMark[a1] = true
       C.pins[a1] = nil
       C.fresh[a1] = nil
       C.dismissed[a1] = nil
       suppressed[a1] = nil
+      notHandOff[a1] = nil
     end
   end
   schedule()
